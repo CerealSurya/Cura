@@ -12,6 +12,8 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "servo.h"
+#include "proximity_link.h"
+#include "../../proximity_protocol.h"
 
 #define LIDAR_UART        UART_NUM_1
 #define LIDAR_TX_PIN      GPIO_NUM_17
@@ -48,12 +50,53 @@ static void dispatch_task(void *arg)
     while (1) {
         if (xQueueReceive(scan_queue, &scan, portMAX_DELAY) != pdTRUE) continue;
 
-        /* One line per scan: servo_angle,d0,d1,...,d359 */
-        printf("%d", scan.servo_angle);
+        uint16_t closest_left_distance_mm = 0;
+        uint16_t closest_right_distance_mm = 0;
+        uint16_t closest_shared_distance_mm = 0;
         for (int i = 0; i < 360; i++) {
-            printf(",%u", scan.dist_mm[i]);
+            uint16_t distance_mm = scan.dist_mm[i];
+            if (distance_mm == 0) continue;
+
+            proximity_angle_side_t side = proximity_angle_side((uint16_t)i);
+            if (side == PROXIMITY_ANGLE_SHARED) {
+                if (closest_shared_distance_mm == 0 ||
+                    distance_mm < closest_shared_distance_mm) {
+                    closest_shared_distance_mm = distance_mm;
+                }
+            } else if (side == PROXIMITY_ANGLE_LEFT) {
+                if (closest_left_distance_mm == 0 ||
+                    distance_mm < closest_left_distance_mm) {
+                    closest_left_distance_mm = distance_mm;
+                }
+            } else if (closest_right_distance_mm == 0 ||
+                       distance_mm < closest_right_distance_mm) {
+                closest_right_distance_mm = distance_mm;
+            }
         }
-        printf("\n-----------\n");
+
+        if (closest_shared_distance_mm > 0) {
+            if (closest_left_distance_mm == 0 ||
+                closest_shared_distance_mm < closest_left_distance_mm) {
+                closest_left_distance_mm = closest_shared_distance_mm;
+            }
+            if (closest_right_distance_mm == 0 ||
+                closest_shared_distance_mm < closest_right_distance_mm) {
+                closest_right_distance_mm = closest_shared_distance_mm;
+            }
+        }
+
+        esp_err_t send_err = proximity_link_send(
+            closest_left_distance_mm,
+            closest_right_distance_mm
+        );
+        if (send_err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not broadcast distance: %s", esp_err_to_name(send_err));
+        }
+
+        printf("Servo: %d | Left: %u mm | Right: %u mm\n",
+               scan.servo_angle,
+               closest_left_distance_mm,
+               closest_right_distance_mm);
     }
 }
 
@@ -89,10 +132,17 @@ static void lidar_task(void *arg)
                     int deg = (int)nodes[i].angle_deg % 360;
                     if (deg < 0) deg += 360;
 
-                    scan.dist_mm[deg] = (uint16_t)nodes[i].distance_mm;
-                    if (!seen[deg]) {
-                        seen[deg] = true;
-                        filled++;
+                    uint16_t distance_mm = (uint16_t)nodes[i].distance_mm;
+                    if (distance_mm > 0) {
+                        if (scan.dist_mm[deg] == 0 ||
+                            distance_mm < scan.dist_mm[deg]) {
+                            scan.dist_mm[deg] = distance_mm;
+                        }
+
+                        if (!seen[deg]) {
+                            seen[deg] = true;
+                            filled++;
+                        }
                     }
                 }
             }
@@ -142,6 +192,12 @@ void app_main(void)
     scan_queue = xQueueCreate(SCAN_QUEUE_DEPTH, sizeof(scan_t));
     if (!scan_queue) {
         ESP_LOGE(TAG, "Queue create failed");
+        return;
+    }
+
+    err = proximity_link_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ESP-NOW initialization failed");
         return;
     }
 

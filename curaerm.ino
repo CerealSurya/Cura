@@ -1,15 +1,88 @@
+#include <SPI.h>
 #include <Wire.h>
 #include "Adafruit_DRV2605.h"
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <esp_idf_version.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include "proximity_protocol.h"
+
+#define WRISTBAND_SIDE_LEFT  1
+#define WRISTBAND_SIDE_RIGHT 2
+
+// Set to WRISTBAND_SIDE_LEFT on the left band and WRISTBAND_SIDE_RIGHT on the right band.
+#define WRISTBAND_SIDE WRISTBAND_SIDE_LEFT
 
 Adafruit_DRV2605 haptic;
+static QueueHandle_t distanceQueue;
 
-// Define clear proximity levels for your RPLIDAR C1 integration later
+struct ReceivedMeasurement {
+  uint16_t sequence;
+  uint16_t leftDistanceMm;
+  uint16_t rightDistanceMm;
+};
+
+#if WRISTBAND_SIDE != WRISTBAND_SIDE_LEFT && \
+    WRISTBAND_SIDE != WRISTBAND_SIDE_RIGHT
+#error "WRISTBAND_SIDE must be WRISTBAND_SIDE_LEFT or WRISTBAND_SIDE_RIGHT"
+#endif
+
 enum ProximityLevel {
   NONE = 0,
-  FAR_WARNING = 1,    // 2 tiny, gentle pulses
-  MEDIUM_WARNING = 2, // 2 stronger, longer pulses
-  CRITICAL_CLOSE = 3  // 1 long, very strong continuous pulse
+  FAR_WARNING = 1,
+  MEDIUM_WARNING = 2,
+  CRITICAL_CLOSE = 3
 };
+
+static ProximityLevel levelForDistance(uint16_t distanceMm) {
+  if (distanceMm == 0 || distanceMm > PROXIMITY_FAR_MAX_MM) {
+    return NONE;
+  }
+  if (distanceMm <= PROXIMITY_CRITICAL_MAX_MM) {
+    return CRITICAL_CLOSE;
+  }
+  if (distanceMm <= PROXIMITY_MEDIUM_MAX_MM) {
+    return MEDIUM_WARNING;
+  }
+  return FAR_WARNING;
+}
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+static void onDataReceived(
+    const esp_now_recv_info_t *info,
+    const uint8_t *data,
+    int dataLength)
+#else
+static void onDataReceived(
+    const uint8_t *senderAddress,
+    const uint8_t *data,
+    int dataLength)
+#endif
+{
+#if ESP_IDF_VERSION_MAJOR >= 5
+  (void)info;
+#else
+  (void)senderAddress;
+#endif
+
+  if (dataLength < 0) {
+    return;
+  }
+
+  ReceivedMeasurement measurement;
+  if (!proximity_packet_decode(
+          data,
+          static_cast<size_t>(dataLength),
+          &measurement.sequence,
+          &measurement.leftDistanceMm,
+          &measurement.rightDistanceMm)) {
+    return;
+  }
+
+  xQueueOverwrite(distanceQueue, &measurement);
+}
 
 void setup() {
   Serial.begin(115200);
@@ -30,8 +103,50 @@ void setup() {
   // Configure the driver for an ERM (Eccentric Rotating Mass) motor
   haptic.selectLibrary(1);              // Library #1 is standard ERM effects
   haptic.setMode(DRV2605_MODE_INTTRIG); // Internal Trigger Mode
-  
-  Serial.println("Success! Testing proximity levels...");
+
+  distanceQueue = xQueueCreate(1, sizeof(ReceivedMeasurement));
+  if (distanceQueue == nullptr) {
+    Serial.println("ERROR: Could not create distance queue!");
+    while (1) {
+      delay(1000);
+    }
+  }
+
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.println("ERROR: Could not start Wi-Fi station mode!");
+    while (1) {
+      delay(1000);
+    }
+  }
+  if (esp_wifi_set_channel(PROXIMITY_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+    Serial.println("ERROR: Could not set ESP-NOW Wi-Fi channel!");
+    while (1) {
+      delay(1000);
+    }
+  }
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ERROR: ESP-NOW initialization failed!");
+    while (1) {
+      delay(1000);
+    }
+  }
+
+  if (esp_now_register_recv_cb(onDataReceived) != ESP_OK) {
+    Serial.println("ERROR: Could not register ESP-NOW receiver!");
+    while (1) {
+      delay(1000);
+    }
+  }
+
+  Serial.print("Ready for distance broadcasts on channel ");
+  Serial.println(PROXIMITY_WIFI_CHANNEL);
+  Serial.print("This band responds to the ");
+#if WRISTBAND_SIDE == WRISTBAND_SIDE_LEFT
+  Serial.println("left-side distance.");
+#else
+  Serial.println("right-side distance.");
+#endif
 }
 
 // Helper function to trigger vibrations based on proximity level
@@ -81,17 +196,43 @@ void triggerProximityAlert(ProximityLevel level) {
 }
 
 void loop() {
-  // --- SIMULATION LOOP (Replace this with your RPLIDAR C1 logic later) ---
-  
-  // Simulate Level 1 (2 tiny pulses)
-  triggerProximityAlert(FAR_WARNING);
-  delay(2500);
+  static ProximityLevel activeLevel = NONE;
+  static uint32_t lastPacketAt = 0;
+  static uint32_t lastAlertAt = 0;
+  static bool hasMeasurement = false;
+  static uint16_t currentDistanceMm = 0;
 
-  // Simulate Level 2 (2 stronger, longer pulses)
-  triggerProximityAlert(MEDIUM_WARNING);
-  delay(2500);
+  ReceivedMeasurement measurement;
+  uint32_t now = millis();
+  if (xQueueReceive(distanceQueue, &measurement, 0) == pdTRUE) {
+#if WRISTBAND_SIDE == WRISTBAND_SIDE_LEFT
+    currentDistanceMm = measurement.leftDistanceMm;
+#else
+    currentDistanceMm = measurement.rightDistanceMm;
+#endif
+    lastPacketAt = now;
+    hasMeasurement = true;
+  }
 
-  // Simulate Level 3 (1 long, continuous strong pulse)
-  triggerProximityAlert(CRITICAL_CLOSE);
-  delay(3500); // Gives the long continuous buzz time to finish
+  if (hasMeasurement && now - lastPacketAt > 1200U) {
+    hasMeasurement = false;
+    activeLevel = NONE;
+  }
+
+  if (hasMeasurement) {
+    ProximityLevel newLevel = levelForDistance(currentDistanceMm);
+    if (newLevel != activeLevel ||
+        (newLevel != NONE && now - lastAlertAt >= 2000U)) {
+      activeLevel = newLevel;
+      if (newLevel != NONE) {
+        Serial.print("Closest distance: ");
+        Serial.print(currentDistanceMm);
+        Serial.println(" mm");
+        triggerProximityAlert(newLevel);
+        lastAlertAt = now;
+      }
+    }
+  }
+
+  delay(10);
 }
